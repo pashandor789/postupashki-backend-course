@@ -23,6 +23,11 @@ func init() {
 	flag.IntVar(&timeoutVal, "t", defaultTimeout, usage)
 }
 
+type Response struct {
+	Index int
+	Resp  *http.Response
+}
+
 func renderUrl(url string) string {
 	if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
 		return url
@@ -52,7 +57,7 @@ func renderResponse(resp http.Response) error {
 
 }
 
-func getWrapper(ctx context.Context, client http.Client, url string, ch chan<- http.Response) error {
+func getWrapper(ctx context.Context, client http.Client, url string, ch chan<- Response, idx int) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", renderUrl(url), nil)
 
 	if err != nil {
@@ -71,7 +76,7 @@ func getWrapper(ctx context.Context, client http.Client, url string, ch chan<- h
 		}
 		return nil
 
-	case ch <- *resp:
+	case ch <- Response{idx, resp}:
 		return nil
 	}
 
@@ -79,17 +84,20 @@ func getWrapper(ctx context.Context, client http.Client, url string, ch chan<- h
 
 func processUrls(ctx context.Context, client http.Client, urls []string) error {
 
-	ch := make(chan http.Response)
-	errCh := make(chan int)
+	resCh := make(chan Response)
+	errCh := make(chan error)
+	cancels := make([]context.CancelFunc, len(urls))
 
-	for _, url := range urls {
+	for i, url := range urls {
+		requestCtx, cancel := context.WithCancel(ctx)
+		cancels[i] = cancel
 		go func() {
-			if err := getWrapper(ctx, client, url, ch); err != nil {
+			if err := getWrapper(requestCtx, client, url, resCh, i); err != nil {
 				select {
-				case errCh <- 1:
+				case errCh <- err:
 					return
 
-				case <-ctx.Done():
+				case <-requestCtx.Done():
 					return
 				}
 			}
@@ -98,7 +106,13 @@ func processUrls(ctx context.Context, client http.Client, urls []string) error {
 
 	for i := range len(urls) {
 		select {
-		case result := <-ch:
+		case resp := <-resCh:
+			idx, result := resp.Index, *resp.Resp
+			for j, cancel := range cancels {
+				if j != idx && cancel != nil {
+					cancel()
+				}
+			}
 			err := renderResponse(result)
 			if err != nil {
 				return err
@@ -108,12 +122,12 @@ func processUrls(ctx context.Context, client http.Client, urls []string) error {
 		case <-ctx.Done():
 			return ctx.Err()
 
-		case <-errCh:
+		case err := <-errCh:
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return ctx.Err()
 			}
+			fmt.Fprintln(os.Stderr, err.Error())
 			if i+1 == len(urls) {
-				fmt.Println("All requests returned error")
 				return errors.New("all requests executed with error")
 			}
 
@@ -151,6 +165,7 @@ func main() {
 	if errors.Is(err, context.DeadlineExceeded) {
 		os.Exit(228)
 	} else if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
