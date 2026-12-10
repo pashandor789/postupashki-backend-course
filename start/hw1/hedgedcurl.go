@@ -24,8 +24,26 @@ func init() {
 }
 
 type Response struct {
-	Index int
-	Resp  *http.Response
+	Proto  string
+	Status string
+	Header http.Header
+	Body   string
+}
+
+func (r *Response) ReadResponse(resp *http.Response) error {
+	r.Proto = resp.Proto
+	r.Status = resp.Status
+	r.Header = resp.Header
+
+	body, err := io.ReadAll(resp.Body)
+
+	if err != nil {
+		return err
+	}
+
+	r.Body = string(body)
+
+	return nil
 }
 
 func renderUrl(url string) string {
@@ -35,29 +53,21 @@ func renderUrl(url string) string {
 	return "https://" + url
 }
 
-func renderResponse(resp http.Response) error {
-	defer func(Body io.ReadCloser) {
-		err := Body.Close()
-		if err != nil {
-			return
-		}
-	}(resp.Body)
-	fmt.Println(resp.Proto, " ", resp.Status)
-	err := resp.Header.Write(os.Stdout)
+func renderResponse(w io.Writer, resp *Response) error {
+	_, err := fmt.Fprintf(w, "%s %s\r\n", resp.Proto, resp.Status)
 	if err != nil {
 		return err
 	}
-	b, err := io.ReadAll(resp.Body)
+	err = resp.Header.Write(w)
 	if err != nil {
-		fmt.Println("Error reading body ", err)
 		return err
 	}
-	fmt.Println(string(b))
-	return nil
+	_, err = fmt.Fprintf(w, "\r\n%s", resp.Body)
+	return err
 
 }
 
-func getWrapper(ctx context.Context, client http.Client, url string, ch chan<- Response, idx int) error {
+func getWrapper(ctx context.Context, client *http.Client, url string, resCh chan<- *Response) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", renderUrl(url), nil)
 
 	if err != nil {
@@ -68,75 +78,63 @@ func getWrapper(ctx context.Context, client http.Client, url string, ch chan<- R
 		return err
 	}
 
+	defer resp.Body.Close()
+
+	var result Response
+
+	err = result.ReadResponse(resp)
+	if err != nil {
+		return err
+	}
+
 	select {
 	case <-ctx.Done():
-		err := resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		return nil
+		return ctx.Err()
 
-	case ch <- Response{idx, resp}:
+	case resCh <- &result:
 		return nil
 	}
 
 }
 
-func processUrls(ctx context.Context, client http.Client, urls []string) error {
+func processUrls(ctx context.Context, client *http.Client, urls []string) (*Response, error) {
 
-	resCh := make(chan Response)
+	resCh := make(chan *Response)
 	errCh := make(chan error)
-	cancels := make([]context.CancelFunc, len(urls))
 
-	for i, url := range urls {
-		requestCtx, cancel := context.WithCancel(ctx)
-		cancels[i] = cancel
+	for _, url := range urls {
 		go func() {
-			if err := getWrapper(requestCtx, client, url, resCh, i); err != nil {
+			if err := getWrapper(ctx, client, url, resCh); err != nil {
 				select {
-				case errCh <- err:
+				case errCh <- fmt.Errorf("request to %s returned: %w", url, err):
 					return
 
-				case <-requestCtx.Done():
+				case <-ctx.Done():
 					return
 				}
 			}
 		}()
 	}
 
-	for i := range len(urls) {
+	for range len(urls) {
 		select {
 		case resp := <-resCh:
-			idx, result := resp.Index, *resp.Resp
-			for j, cancel := range cancels {
-				if j != idx && cancel != nil {
-					cancel()
-				}
-			}
-			err := renderResponse(result)
-			if err != nil {
-				return err
-			}
-			return nil
+			return resp, nil
 
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 
 		case err := <-errCh:
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return ctx.Err()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			fmt.Fprintln(os.Stderr, err.Error())
-			if i+1 == len(urls) {
-				return errors.New("all requests executed with error")
-			}
-
+			fmt.Fprintln(os.Stderr, err)
 		}
 	}
-	return nil
+	return nil, errors.New("all requests executed with error")
 }
 
-func startClient(ctx context.Context, urls []string, timeout int) error {
+func startClient(ctx context.Context, urls []string, timeout int) (*Response, error) {
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 
 	defer cancel()
@@ -144,13 +142,12 @@ func startClient(ctx context.Context, urls []string, timeout int) error {
 	client := http.Client{}
 
 	if len(urls) == 0 {
-		fmt.Println("No urls to request")
-		return errors.New("empty url arguments")
+		return nil, errors.New("empty url arguments")
 	}
 
-	err := processUrls(ctxWithTimeout, client, urls)
+	resp, err := processUrls(ctxWithTimeout, &client, urls)
 
-	return err
+	return resp, err
 
 }
 
@@ -160,11 +157,18 @@ func main() {
 	urls := flag.Args()
 
 	ctx := context.Background()
-	err := startClient(ctx, urls, timeoutVal)
+	result, err := startClient(ctx, urls, timeoutVal)
 
 	if errors.Is(err, context.DeadlineExceeded) {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(228)
 	} else if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	err = renderResponse(os.Stdout, result)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
