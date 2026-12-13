@@ -47,7 +47,9 @@ func (r *Response) ReadResponse(resp *http.Response) error {
 }
 
 func renderUrl(url string) string {
-	if strings.HasPrefix(url, "https://") || strings.HasPrefix(url, "http://") {
+	toCheck := strings.ToLower(url)
+	if strings.HasPrefix(toCheck, "https://") ||
+		strings.HasPrefix(toCheck, "http://") {
 		return url
 	}
 	return "https://" + url
